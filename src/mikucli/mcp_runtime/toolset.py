@@ -3,7 +3,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
+from ..cancellation import StopRequested
 from ..mcp_config import McpConfig, McpConfigError
+from ..run_control import RunLimitExceeded
 from ..tools import ConfirmTool, ToolApprovalRequest, ToolResult, ToolRiskLevel
 from .client import ThreadedMcpClient
 from .content import field, find_tool, mcp_result_to_tool_result
@@ -72,6 +74,8 @@ class McpToolSet:
             return ToolResult(ok=False, content="MCP tool call denied by user.", denied=True)
         try:
             result = self.client.call_tool(binding.server, binding.mcp_tool_name, arguments)
+        except (StopRequested, RunLimitExceeded):
+            raise
         except Exception as exc:
             return ToolResult(ok=False, content=f"MCP tool call failed: {exc}")
         return mcp_result_to_tool_result(result)

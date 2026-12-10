@@ -10,20 +10,23 @@ from pathlib import Path
 from queue import Queue
 from threading import Event
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 import httpx
 
+from mikucli.cancellation import StopRequested
 from mikucli.cli_support.interactive import ApprovalBroker
 from mikucli.http_requests import ProviderRequestError
 from mikucli.langgraph_runtime import GraphAgentSession
 from mikucli.llm import AssistantMessage, ModelClient, TokenUsage, ToolCall
+from mikucli.mcp_config import McpConfig, McpServerConfig, McpToolBinding
 from mikucli.mcp_runtime.server import ServerRuntime
+from mikucli.mcp_runtime.toolset import McpToolSet
 from mikucli.memory import MemoryEntry, MemoryType
 from mikucli.multi_agent import OrchestratorSession
 from mikucli.react import AgentSession
 from mikucli.run_control import RunLimitExceeded, RunLimits
-from mikucli.tools import ToolRegistry, ToolResult
+from mikucli.tools import ToolRegistry, ToolResult, ToolRiskLevel
 from mikucli.workspace import Workspace
 
 
@@ -371,6 +374,58 @@ class TaskOutcomeTests(unittest.TestCase):
         command = runtime._commands.get_nowait()
         with self.assertRaises(RunLimitExceeded):
             command.guard()
+
+    def test_interrupted_mcp_call_is_skipped_and_next_turn_reconnects(self):
+        config = McpConfig(
+            servers={"s": McpServerConfig("s", "cmd")},
+            tools={"lookup": McpToolBinding("lookup", "s", "lookup", risk=ToolRiskLevel.LOW)},
+        )
+        for error, status, reason in (
+            (StopRequested("stopped by user"), "stopped", "user_request"),
+            (RunLimitExceeded("duration_limit", "deadline reached"), "limit_reached", "duration_limit"),
+        ):
+            with self.subTest(reason=reason):
+                # Deliver the interruption through the queued command's response.
+                runtime = object.__new__(ServerRuntime)
+                runtime._server = SimpleNamespace(tools=[{"name": "lookup"}])
+                runtime._closed = False
+                runtime._main_task = None
+                runtime._thread = Mock()
+                runtime._thread.is_alive.return_value = False
+                runtime._commands = Mock()
+                runtime._commands.put.side_effect = lambda command: command.response.set_exception(error)
+                replacement = Mock(spec=ServerRuntime, closed=False)
+                replacement.call_tool.return_value = {"content": [{"type": "text", "text": "found"}]}
+                with patch(
+                    "mikucli.mcp_runtime.client.ServerRuntime", side_effect=[runtime, replacement]
+                ) as connect:
+                    tools = McpToolSet.connect(config=config, workspace=self.root)
+                    self.addCleanup(tools.close)
+                    model = SequenceClient(
+                        message("", [ToolCall("first", "lookup", {})]),
+                        message("", [ToolCall("retry", "lookup", {})]),
+                        message(),
+                    )
+                    session = self.session(AgentSession, model, tools=tools)
+                    result = session.run_turn("lookup")
+                    self.assertEqual((result.status, result.reason), (status, reason))
+                    events = json.loads(result.log_path.read_text(encoding="utf-8"))["events"]
+                    self.assertEqual(
+                        [e["tool_call_id"] for e in events if e["type"] == "tool_skipped"],
+                        ["first"],
+                    )
+                    self.assertFalse(any(e["type"] == "tool_result" for e in events))
+                    self.assertEqual(connect.call_count, 1)
+
+                    result = session.run_turn("try again")
+                    self.assertEqual(result.status, "succeeded")
+                    events = json.loads(result.log_path.read_text(encoding="utf-8"))["events"]
+                    self.assertEqual(
+                        [(e["ok"], e["content"]) for e in events if e["type"] == "tool_result"],
+                        [(True, "found")],
+                    )
+                    replacement.call_tool.assert_called_once_with("lookup", {})
+                    self.assertEqual(connect.call_count, 2)
 
     def test_cancelled_multi_tool_response_keeps_history_valid_for_next_prompt(self):
         stop = Event()

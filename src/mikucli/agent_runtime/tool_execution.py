@@ -60,12 +60,13 @@ def _execute_tool_calls(
         invocation_error: Exception | None = None
         try:
             result = getattr(session, "model_tools", session.tools).invoke(call.name, call.arguments)
-        except StopRequested as exc:
-            invocation_error = exc
-            result = _exception_result(call.name, exc)
-        except RunLimitExceeded as exc:
-            invocation_error = exc
-            result = _exception_result(call.name, exc)
+        except (StopRequested, RunLimitExceeded) as exc:
+            session.trace_recorder.end_span(
+                span_id,
+                status="error",
+                attributes={"tool.ok": False, "error.type": type(exc).__name__, "error.message": str(exc)},
+            )
+            raise
         except Exception as exc:  # noqa: BLE001 - normalize extension failures
             invocation_error = exc
             result = _exception_result(call.name, exc)
@@ -164,8 +165,6 @@ def _execute_tool_calls(
                 },
                 content=content,
             )
-        if isinstance(invocation_error, (StopRequested, RunLimitExceeded)):
-            raise invocation_error
         raise_if_stop_requested(stop_requested)
 
 

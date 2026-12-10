@@ -7,6 +7,7 @@ import tempfile
 import threading
 import time
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import asynccontextmanager, redirect_stderr
 from pathlib import Path
 from types import SimpleNamespace
@@ -15,8 +16,10 @@ from unittest.mock import patch
 
 from mikucli.mcp_config import McpConfig, McpConfigError, McpServerConfig, McpToolBinding
 from mikucli.mcp_tools import (
+    McpRuntimeError,
     McpServerStatus,
     McpToolSet,
+    ThreadedMcpClient,
     _ConnectedServer,
     _ServerRuntime,
     _run_in_daemon_thread_pool,
@@ -179,6 +182,29 @@ class McpToolSetTests(unittest.TestCase):
 
             self.assertEqual(result.content[0].text, "called read_file")
             self.assertIs(runtime.exit_stack.enter_task, runtime.exit_stack.close_task)
+
+    def test_list_tools_reconnects_once_and_client_close_is_final(self) -> None:
+        runtimes = []
+
+        def connect(*args):
+            runtime = SameTaskRuntime(*args)
+            runtimes.append(runtime)
+            return runtime
+
+        with patch("mikucli.mcp_runtime.client.ServerRuntime", side_effect=connect):
+            client = ThreadedMcpClient(_config(ToolRiskLevel.LOW), Path("."))
+            self.addCleanup(client.close)
+            runtimes[0].close()
+            with ThreadPoolExecutor(max_workers=4) as pool:
+                for tools in pool.map(client.list_tools, ["zread"] * 4):
+                    self.assertEqual([tool.name for tool in tools], ["read_file"])
+            client.close()
+            self.assertTrue(runtimes[1].closed)
+            with self.assertRaisesRegex(McpRuntimeError, "^MCP client is closed$"):
+                client.list_tools("zread")
+            with self.assertRaisesRegex(McpRuntimeError, "^MCP client is closed$"):
+                client.call_tool("zread", "read_file", {})
+            self.assertEqual(len(runtimes), 2)
 
     def test_server_runtime_uses_subprocess_safe_stderr_under_redirection(self) -> None:
         captured_errlogs: list[Any] = []

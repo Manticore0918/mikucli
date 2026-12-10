@@ -65,6 +65,10 @@ class ServerRuntime:
             self.close()
             raise
 
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
     def list_tools(self) -> list[Any]:
         return list(self._connected_server().tools)
 

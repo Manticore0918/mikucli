@@ -17,6 +17,7 @@ class ThreadedMcpClient:
         self.config = config
         self.workspace = workspace
         self._runtimes: dict[str, ServerRuntime] = {}
+        self._lock = threading.RLock()
         self._closed = False
         created_runtimes: dict[str, ServerRuntime] = {}
         created_lock = threading.Lock()
@@ -59,21 +60,31 @@ class ThreadedMcpClient:
         return statuses
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
-        for runtime in reversed(list(self._runtimes.values())):
-            runtime.close()
-        self._runtimes.clear()
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+            for runtime in reversed(list(self._runtimes.values())):
+                runtime.close()
+            self._runtimes.clear()
 
     def _connect_runtime(self, server_name: str) -> tuple[str, ServerRuntime]:
         return server_name, ServerRuntime(self.config, self.workspace, server_name)
 
     def _runtime(self, server_name: str) -> ServerRuntime:
-        try:
-            return self._runtimes[server_name]
-        except KeyError as exc:
-            raise McpRuntimeError(f"MCP server is not connected: {server_name}") from exc
+        with self._lock:
+            if self._closed:
+                raise McpRuntimeError("MCP client is closed")
+            if server_name not in self.config.servers:
+                raise McpRuntimeError(f"MCP server is not connected: {server_name}")
+            runtime = self._runtimes.get(server_name)
+            if runtime is None or getattr(runtime, "closed", False):
+                _, runtime = self._connect_runtime(server_name)
+                if self._closed:
+                    runtime.close()
+                    raise McpRuntimeError("MCP client is closed")
+                self._runtimes[server_name] = runtime
+            return runtime
 
 
 def run_in_daemon_thread_pool(items: list[Any], worker: Any, *, max_workers: int) -> list[Any]:
