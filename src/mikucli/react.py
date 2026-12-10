@@ -17,6 +17,7 @@ from .agent_runtime.contracts import (
     ToolSet,
 )
 from .agent_runtime.messages import assistant_message as _assistant_message
+from .agent_runtime.messages import maybe_compress_context, prepare_model_messages
 from .agent_runtime.outcomes import finish_session, trace_outcome
 from .agent_runtime.tool_execution import handle_tool_calls
 from .config import DEFAULT_CONTEXT_WINDOW_TOKENS, DEFAULT_MAX_TOOL_INLINE_BYTES, resolve_context_soft_cap
@@ -28,10 +29,9 @@ from .memory import (
     MapReduceContextCompressor,
     MemoryRetriever,
     SessionMemory,
-    token_usage_ratio,
 )
 from .memory.archive import SessionArchive
-from .memory.prompt_budget import check_prompt, estimate_prompt_tokens, fits_prompt, output_reserve
+from .memory.prompt_budget import output_reserve
 from .memory.tool_spill import validate_tool_inline_bytes
 from .memory.tools import SessionMemoryTools
 from .observability import TraceRecorder, create_trace_recorder
@@ -303,23 +303,7 @@ class AgentSession:
     def _prepare_model_messages(self, query: str | None, active_skill: Skill | None,
                                 tool_schemas: list[dict], run_log: RunLog,
                                 trace_id: str = "", parent_span_id: str = "") -> list[dict]:
-        overlay = active_skill.system_overlay() if active_skill is not None else ""
-        required = self.memory.messages(system_overlay=overlay, include_retrieved=False)
-        ledger = self.memory.ledger.message()
-        check_prompt([required[0], *([ledger] if ledger else [])], tool_schemas, self.context_window_tokens)
-        if not fits_prompt(required, tool_schemas, self.context_soft_cap_tokens):
-            staged = self.memory.stage_entries_to_fit_soft_cap(
-                retain_rounds=self.retain_recent_rounds, system_overlay=overlay,
-                tools=tool_schemas, soft_cap_tokens=self.context_soft_cap_tokens,
-            )
-            if staged:
-                remaining = self.memory.messages(system_overlay=overlay, include_retrieved=False)
-                check_prompt(remaining, tool_schemas, self.context_window_tokens)
-                usage = TokenUsage(total_tokens=estimate_prompt_tokens(required, tool_schemas))
-                self._maybe_compress_context(usage, run_log, trace_id=trace_id, parent_span_id=parent_span_id, force=True)
-        return self.memory.messages(query=query, system_overlay=overlay,
-                                    context_window_tokens=self.context_window_tokens,
-                                    context_soft_cap_tokens=self.context_soft_cap_tokens, tools=tool_schemas)
+        return prepare_model_messages(self, query, active_skill, tool_schemas, run_log, trace_id, parent_span_id)
 
     def _maybe_compress_context(
         self,
@@ -330,33 +314,7 @@ class AgentSession:
         parent_span_id: str = "",
         force: bool = False,
     ) -> None:
-        ratio = token_usage_ratio(usage.total_tokens, self.context_soft_cap_tokens)
-        if ratio is None or (not force and ratio <= self.compression_threshold):
-            return
-        span_id = self.trace_recorder.start_span(
-            trace_id=trace_id,
-            name="memory.compress",
-            kind="memory",
-            parent_span_id=parent_span_id,
-            attributes={
-                "memory.token_usage_ratio": ratio,
-                "llm.total_tokens": usage.total_tokens,
-                "context_window_tokens": self.context_window_tokens,
-                "context_soft_cap_tokens": self.context_soft_cap_tokens,
-            },
-        )
-        status = "ok"
-        span_attributes: dict[str, Any] = {}
-        try:
-            if not force:
-                self.memory.prepare_entries_for_compression(self.retain_recent_rounds)
-            self._compress_context(usage, run_log, ratio, span_attributes)
-        except BaseException as exc:
-            status = "error"
-            span_attributes.update({"error.type": type(exc).__name__, "error.message": str(exc)})
-            raise
-        finally:
-            self.trace_recorder.end_span(span_id, status=status, attributes=span_attributes)
+        maybe_compress_context(self, usage, run_log, trace_id=trace_id, parent_span_id=parent_span_id, force=force)
 
     def _compress_context(
         self,

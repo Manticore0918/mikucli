@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from mikucli.react import BASE_AGENT_INSTRUCTIONS
 
-from .models import DEFAULT_SUBAGENTS, SubAgentSpec
+from .models import DEFAULT_SUBAGENTS, ExecutionStep, SubAgentSpec
 
 
 READ_ONLY_AGENT_INSTRUCTIONS = """You may use only the tools made available to you. Those tools are read-only inspection tools. Do not write files, run shell commands, save memory, or perform external mutation.
@@ -76,3 +76,42 @@ Execute only the step delegated by the orchestrator. Return a concise result tha
 
 {BASE_AGENT_INSTRUCTIONS}
 """
+
+
+def worker_task(
+    task_prompt: str,
+    step: ExecutionStep,
+    attempt: int,
+    max_step_attempts: int,
+    feedback: str,
+    dependency_context: str = "",
+    session_context: str = "",
+) -> str:
+    feedback_block = f"\nReviewer feedback to address:\n{feedback}\n" if feedback else ""
+    dependency_block = (
+        f"\nCompleted dependency step context (first 500 characters):\n{dependency_context}\n"
+        if dependency_context
+        else ""
+    )
+    return (
+        f"Original task:\n{task_prompt}\n\n"
+        f"ExecutionStep {step.id}: {step.title or step.id}\n"
+        f"{step.task}\n\n"
+        f"Attempt: {attempt} of {max_step_attempts}."
+        f"{dependency_block}"
+        f"{feedback_block}"
+        f"{prior_session_context_block(session_context)}"
+    )
+
+
+def review_task(
+    task_prompt: str, step: ExecutionStep, worker_result: str, session_context: str = ""
+) -> str:
+    return (
+        "Review this completed execution step. Return only the required JSON review object.\n\n"
+        f"Original task:\n{task_prompt}\n\n"
+        f"ExecutionStep {step.id}: {step.title or step.id}\n"
+        f"{step.task}\n\n"
+        f"Worker result:\n{worker_result}"
+        f"{prior_session_context_block(session_context)}"
+    )

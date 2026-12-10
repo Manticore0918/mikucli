@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import os
 import re
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +26,30 @@ def is_hidden_internal(path: Path, workspace_root: Path) -> bool:
 
 def is_ignored_traversal_dir(name: str) -> bool:
     return name in INTERNAL_HIDDEN_DIRS or name in DEFAULT_IGNORED_DIRS or name.endswith(".egg-info")
+
+
+def iter_workspace_files(root: Path, workspace_root: Path) -> Iterator[str]:
+    try:
+        entries = sorted(root.iterdir(), key=lambda entry: entry.name)
+    except OSError:
+        return
+    for entry in entries:
+        if entry.name in INTERNAL_HIDDEN_DIRS:
+            continue
+        if entry.is_symlink():
+            try:
+                target = entry.resolve(strict=True)
+            except (OSError, RuntimeError):
+                continue
+            if not target.is_relative_to(workspace_root) or is_hidden_internal(target, workspace_root):
+                continue
+            if target.is_file():
+                yield entry.relative_to(workspace_root).as_posix()
+        elif entry.is_dir():
+            if not is_ignored_traversal_dir(entry.name):
+                yield from iter_workspace_files(entry, workspace_root)
+        elif entry.is_file():
+            yield entry.relative_to(workspace_root).as_posix()
 
 
 def optional_int(value: Any) -> int | None:

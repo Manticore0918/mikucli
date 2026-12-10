@@ -5,7 +5,6 @@ import os
 import signal
 import subprocess
 import threading
-from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -17,12 +16,11 @@ from ..memory import LongTermMemory, MemoryStorageError
 from ..sensitive_paths import DEFAULT_SENSITIVE_PATH_POLICY, SensitivePathMatch, SensitivePathPolicy
 from ..workspace import Workspace, WorkspaceError
 from .helpers import (
-    INTERNAL_HIDDEN_DIRS,
     MAX_READ_CHARS,
     MAX_READ_LINES,
     extract_leading_env_assignments,
     is_hidden_internal,
-    is_ignored_traversal_dir,
+    iter_workspace_files,
     large_file_message,
     optional_int,
     shell_env,
@@ -31,7 +29,7 @@ from .helpers import (
 from .models import ConfirmTool, ToolApprovalRequest, ToolError, ToolResult, ToolRiskLevel
 from .policy import ToolPolicy
 from .schemas import built_in_tool_schemas
-from .process_output import collect_process_output
+from .process_output import _terminate_windows_process_tree, collect_process_output
 from ..run_control import check_active
 
 
@@ -144,31 +142,8 @@ class ToolRegistry:
         if is_hidden_internal(root, workspace_root):
             return ToolResult(ok=True, content="No files matched.")
 
-        def _iter_files(directory: Path) -> Iterator[str]:
-            try:
-                entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
-            except OSError:
-                return
-            for entry in entries:
-                if entry.name in INTERNAL_HIDDEN_DIRS:
-                    continue
-                if entry.is_symlink():
-                    try:
-                        target = entry.resolve(strict=True)
-                    except (OSError, RuntimeError):
-                        continue
-                    if not target.is_relative_to(workspace_root) or is_hidden_internal(target, workspace_root):
-                        continue
-                    if target.is_file():
-                        yield entry.relative_to(workspace_root).as_posix()
-                elif entry.is_dir():
-                    if not is_ignored_traversal_dir(entry.name):
-                        yield from _iter_files(entry)
-                elif entry.is_file():
-                    yield entry.relative_to(workspace_root).as_posix()
-
         matches: list[str] = []
-        for rel in _iter_files(root):
+        for rel in iter_workspace_files(root, workspace_root):
             if fnmatch.fnmatch(Path(rel).name, pattern) or fnmatch.fnmatch(rel, pattern):
                 matches.append(rel)
                 if len(matches) >= max_results:
@@ -348,75 +323,6 @@ class ToolRegistry:
         if self.confirm_tool is None:
             return False
         return self.confirm_tool(request)
-
-
-def _terminate_windows_process_tree(root_pid: int) -> None:
-    """Kill a Windows shell and its descendants without relying on taskkill."""
-
-    import ctypes
-    from ctypes import wintypes
-
-    class ProcessEntry(ctypes.Structure):
-        _fields_ = [
-            ("dwSize", wintypes.DWORD),
-            ("cntUsage", wintypes.DWORD),
-            ("th32ProcessID", wintypes.DWORD),
-            ("th32DefaultHeapID", ctypes.c_size_t),
-            ("th32ModuleID", wintypes.DWORD),
-            ("cntThreads", wintypes.DWORD),
-            ("th32ParentProcessID", wintypes.DWORD),
-            ("pcPriClassBase", wintypes.LONG),
-            ("dwFlags", wintypes.DWORD),
-            ("szExeFile", wintypes.WCHAR * 260),
-        ]
-
-    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
-    kernel32.CreateToolhelp32Snapshot.argtypes = (wintypes.DWORD, wintypes.DWORD)
-    kernel32.CreateToolhelp32Snapshot.restype = wintypes.HANDLE
-    kernel32.Process32FirstW.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
-    kernel32.Process32FirstW.restype = wintypes.BOOL
-    kernel32.Process32NextW.argtypes = (wintypes.HANDLE, ctypes.POINTER(ProcessEntry))
-    kernel32.Process32NextW.restype = wintypes.BOOL
-    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
-    kernel32.OpenProcess.restype = wintypes.HANDLE
-    kernel32.TerminateProcess.argtypes = (wintypes.HANDLE, wintypes.UINT)
-    kernel32.TerminateProcess.restype = wintypes.BOOL
-    kernel32.WaitForSingleObject.argtypes = (wintypes.HANDLE, wintypes.DWORD)
-    kernel32.WaitForSingleObject.restype = wintypes.DWORD
-    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
-    kernel32.CloseHandle.restype = wintypes.BOOL
-
-    snapshot = kernel32.CreateToolhelp32Snapshot(0x00000002, 0)
-    invalid_handle = ctypes.c_void_p(-1).value
-    children: dict[int, list[int]] = {}
-    if snapshot != invalid_handle:
-        try:
-            entry = ProcessEntry()
-            entry.dwSize = ctypes.sizeof(entry)
-            found = kernel32.Process32FirstW(snapshot, ctypes.byref(entry))
-            while found:
-                children.setdefault(int(entry.th32ParentProcessID), []).append(int(entry.th32ProcessID))
-                found = kernel32.Process32NextW(snapshot, ctypes.byref(entry))
-        finally:
-            kernel32.CloseHandle(snapshot)
-
-    ordered: list[int] = []
-
-    def collect(pid: int) -> None:
-        for child_pid in children.get(pid, []):
-            collect(child_pid)
-        ordered.append(pid)
-
-    collect(root_pid)
-    for pid in ordered:
-        handle = kernel32.OpenProcess(0x0001 | 0x00100000, False, pid)
-        if not handle:
-            continue
-        try:
-            kernel32.TerminateProcess(handle, 1)
-            kernel32.WaitForSingleObject(handle, 1000)
-        finally:
-            kernel32.CloseHandle(handle)
 
 
 def _shell_output(stdout: str, stderr: str) -> str:
