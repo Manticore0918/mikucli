@@ -104,6 +104,16 @@ class RequestResilienceTests(unittest.TestCase):
         self.assertGreater(retry_after(date), 27)
         self.assertIsNone(retry_after("nan"))
 
+    def test_chat_in_running_loop_preserves_stop_context(self):
+        client = self.client(lambda _: self.fail("A cancelled request reached the transport"))
+
+        async def chat_from_loop():
+            with stop_context(lambda: True):
+                client.chat(model="test", messages=[], tools=[])
+
+        with self.assertRaises(StopRequested):
+            asyncio.run(chat_from_loop())
+
     def test_user_can_cancel_during_retry_backoff(self):
         stop = threading.Event()
 

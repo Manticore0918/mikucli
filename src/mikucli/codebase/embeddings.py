@@ -1,10 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import math
 from typing import Protocol
 import httpx
-from mikucli.http_requests import ModelResponseError, ProviderRequestError, RequestPolicy, request_json
+from mikucli.http_requests import ModelResponseError, ProviderRequestError, RequestPolicy, request_json_sync
 
 
 PLAIN_RETRIEVAL_PROFILE = "plain-v1"
@@ -54,10 +53,10 @@ class OllamaEmbeddingClient:
         if not inputs:
             return []
         try:
-            raw_response, _ = asyncio.run(request_json(
+            raw_response, _ = request_json_sync(
                 f"{self.base_url}/api/embed", policy=self.request_policy,
                 payload={"model": self.model, "input": inputs}, transport=self.transport,
-            ))
+            )
         except (ProviderRequestError, ModelResponseError) as exc:
             raise EmbeddingError(
                 f"Ollama embedding service failed: {exc} Start Ollama, run 'ollama pull {self.model}', "

@@ -215,6 +215,23 @@ class CodebaseIndexTests(unittest.TestCase):
             with self.assertRaisesRegex(Exception, "Run /index first"):
                 CodebaseIndexReader(active).search("anything", [1.0], limit=1)
 
+    def test_service_search_checks_for_index_before_embedding(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            client = FakeEmbeddingClient()
+            service = CodebaseService(
+                workspace=Path(tmp),
+                embedding_provider="ollama",
+                embedding_model=client.model,
+                ollama_base_url="http://localhost:11434",
+                embedding_client=client,
+            )
+
+            with self.assertRaises(CodebaseIndexError) as error:
+                service.search("configuration")
+
+            self.assertEqual(str(error.exception), "No Codebase Index exists. Run /index first.")
+            self.assertEqual(client.inputs, [])
+
     def test_rebuild_keeps_previous_active_index_when_embedding_fails(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

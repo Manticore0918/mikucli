@@ -106,7 +106,7 @@ class CliReliabilityTests(unittest.TestCase):
             output, errors = StringIO(), StringIO()
             with (
                 patch("mikucli.cli.ModelClient") as client,
-                patch("mikucli.cli_support.reliability.request_json") as request,
+                patch("mikucli.cli_support.reliability.request_json_sync") as request,
             ):
                 request.side_effect = RuntimeError("offline")
                 with redirect_stdout(output), redirect_stderr(errors):

@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextvars
 import math
 import random
+import threading
 import time
+from concurrent.futures import Future
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from email.utils import parsedate_to_datetime
@@ -147,3 +150,40 @@ async def request_json(
                 )
             await cancellable(asyncio.sleep(delay), delay + 1)
     raise AssertionError("unreachable request state")
+
+
+def request_json_sync(
+    url: str,
+    *,
+    policy: RequestPolicy,
+    method: str = "POST",
+    payload: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+    transport: httpx.AsyncBaseTransport | None = None,
+) -> tuple[Any, int]:
+    def run_request() -> tuple[Any, int]:
+        return asyncio.run(request_json(
+            url, policy=policy, method=method, payload=payload,
+            headers=headers, transport=transport,
+        ))
+
+    try:
+        asyncio.get_running_loop()
+    except RuntimeError:
+        pass
+    else:
+        context = contextvars.copy_context()
+        result: Future[tuple[Any, int]] = Future()
+
+        def worker() -> None:
+            try:
+                result.set_result(context.run(run_request))
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        thread = threading.Thread(target=worker)
+        thread.start()
+        thread.join()
+        return result.result()
+
+    return run_request()

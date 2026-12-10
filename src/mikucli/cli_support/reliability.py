@@ -1,10 +1,9 @@
 from __future__ import annotations
 
 import argparse
-import asyncio
 from typing import Any
 
-from mikucli.http_requests import request_json
+from mikucli.http_requests import request_json_sync
 
 
 def positive_int(value: str) -> int:
@@ -89,12 +88,10 @@ def dependency_check(config: Any, memory: Any) -> dict[str, Any]:
         },
     ]
     try:
-        data, _ = asyncio.run(
-            request_json(
-                config.ollama_base_url + "/api/tags",
-                method="GET",
-                policy=config.request_policy,
-            )
+        data, _ = request_json_sync(
+            config.ollama_base_url + "/api/tags",
+            method="GET",
+            policy=config.request_policy,
         )
         names = {item["name"] for item in data["models"]}
         available = (

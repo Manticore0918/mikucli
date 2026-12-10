@@ -1,12 +1,19 @@
 from __future__ import annotations
 
 import asyncio
+import tempfile
 import unittest
+from pathlib import Path
 
+import httpx
 from prompt_toolkit.application.current import set_app
 from prompt_toolkit.input.defaults import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from mikucli.cli_support.commands import handle_slash_command
+from mikucli.codebase.embeddings import OllamaEmbeddingClient
+from mikucli.codebase.service import CodebaseService
+from mikucli.console import TerminalConsole
 from mikucli.terminal_ui import ActivityBuffer, FullScreenTerminalUI, TuiOutputStream
 
 
@@ -153,6 +160,55 @@ class FullScreenTerminalUITests(unittest.TestCase):
         self.assertEqual(action, "exit")
         self.assertEqual(prompts, ["hello", "/exit"])
         self.assertIn("You: hello", ui.activity.text)
+
+    def run_codebase_commands(self, response: httpx.Response) -> str:
+        with tempfile.TemporaryDirectory() as tmp, create_pipe_input() as pipe_input:
+            workspace = Path(tmp)
+            (workspace / "README.md").write_text("Configuration reference", encoding="utf-8")
+            client = OllamaEmbeddingClient(
+                model="nomic-embed-text",
+                base_url="http://ollama.test",
+                transport=httpx.MockTransport(lambda _: response),
+            )
+            service = CodebaseService(
+                workspace=workspace,
+                embedding_provider="ollama",
+                embedding_model=client.model,
+                ollama_base_url=client.base_url,
+                embedding_client=client,
+            )
+            console = TerminalConsole()
+            ui = FullScreenTerminalUI(
+                prompt_label=lambda: "You: ",
+                status_text=lambda: "Agent: idle",
+                approval_text=lambda: "",
+                is_busy=lambda: False,
+                input=pipe_input,
+                output=DummyOutput(),
+            )
+
+            def submit(prompt: str):
+                if prompt == "/exit":
+                    return "exit"
+                handle_slash_command(prompt, service, console)
+                return "continue"
+
+            pipe_input.send_text("/index\r/search configuration\r/exit\r")
+            self.assertEqual(ui.run(submit), "exit")
+            return ui.activity.text
+
+    def test_index_and_search_render_results_in_fullscreen(self) -> None:
+        transcript = self.run_codebase_commands(httpx.Response(200, json={"embeddings": [[1.0]]}))
+
+        self.assertIn("Codebase Index ready: files=1 chunks=1", transcript)
+        self.assertIn("1. README.md:1-1", transcript)
+        self.assertIn("Configuration reference", transcript)
+
+    def test_fullscreen_continues_after_embedding_and_missing_index_errors(self) -> None:
+        transcript = self.run_codebase_commands(httpx.Response(403))
+
+        self.assertIn("Ollama embedding service failed: Provider HTTP 403", transcript)
+        self.assertIn("No Codebase Index exists. Run /index first.", transcript)
 
     def test_ctrl_c_dispatches_stop_while_busy(self) -> None:
         prompts: list[str] = []

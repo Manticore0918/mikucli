@@ -1,13 +1,12 @@
 from __future__ import annotations
 
-import asyncio
 import json
 from dataclasses import dataclass
 from typing import Any
 
 import httpx
 
-from .http_requests import ModelResponseError, RequestPolicy, request_json
+from .http_requests import ModelResponseError, RequestPolicy, request_json_sync
 from .run_control import current_budget, current_response_limit
 
 
@@ -75,10 +74,10 @@ class ModelClient:
         if budget is not None and budget.limits.max_tokens is not None:
             budget.check()
             payload["max_tokens"] = min(response_limit or 4096, max(1, budget.limits.max_tokens - budget.tokens))
-        raw, attempts = asyncio.run(request_json(
+        raw, attempts = request_json_sync(
             self.base_url, policy=self.request_policy, payload=payload,
             headers={"Authorization": f"Bearer {self.api_key}"}, transport=self._transport,
-        ))
+        )
         usage = _parse_token_usage(raw.get("usage") or {}) if isinstance(raw, dict) and isinstance(raw.get("usage", {}), dict) else TokenUsage()
         try:
             choice = raw["choices"][0]

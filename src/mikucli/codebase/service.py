@@ -12,7 +12,7 @@ from .embeddings import (
     retrieval_profile,
 )
 from .files import select_index_files
-from .index import ActiveIndex, CodebaseIndexReader, CodebaseIndexWriter
+from .index import ActiveIndex, CodebaseIndexError, CodebaseIndexReader, CodebaseIndexWriter
 from .types import IndexStats, SearchResult
 
 
@@ -96,6 +96,8 @@ class CodebaseService:
         return stats
 
     def search(self, query: str, limit: int = 8) -> list[SearchResult]:
+        if not self.active_index.exists():
+            raise CodebaseIndexError("No Codebase Index exists. Run /index first.")
         embeddings = self.embedding_client.embed(query_inputs(self.embedding_model, [query]))
         return CodebaseIndexReader(
             self.active_index,
