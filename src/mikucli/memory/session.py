@@ -9,8 +9,9 @@ from .compression import CompressionValidationError
 from .ledger import ProtectedRecord, TaskLedger, evidence_text, source_role
 from .long_term import LongTermMemory
 from .models import ContextCompressor, MemoryEntry, MemoryType, RetrievedMemory
+from .prompt_budget import fits_prompt
 from .retrieval import MemoryRetrievalError, MemoryRetriever
-from .utilities import entry_content, entry_has_tool_calls, recent_round_boundary
+from .utilities import atomic_entry_batches, entry_content, entry_has_tool_calls, recent_round_boundary
 
 
 class SessionMemory:
@@ -215,24 +216,40 @@ class SessionMemory:
         return summary
 
     def prepare_entries_for_compression(self, retain_rounds: int) -> int:
-        if retain_rounds < 0:
-            raise ValueError("retain_rounds must be non-negative")
-        combined = [*self.old_entries, *self.active_entries]
-        boundary = recent_round_boundary(combined, retain_rounds)
-        self.old_entries = combined[:boundary]
-        self.active_entries = combined[boundary:]
+        self.move_entries_before_recent_rounds_to_old(retain_rounds)
+        if self.old_entries or retain_rounds == 0:
+            return len(self.old_entries)
+        if not self.move_entries_before_recent_rounds_to_old(1):
+            batches = atomic_entry_batches(self.active_entries)
+            if len(batches) > 1:
+                keep = min(retain_rounds, len(batches) - 1)
+                self._move_prefix_to_old(sum(len(batch) for batch in batches[:-keep]))
+        return len(self.old_entries)
+
+    def stage_entries_to_fit_soft_cap(
+        self, *, retain_rounds: int, system_overlay: str, tools: list[dict], soft_cap_tokens: int
+    ) -> int:
+        # Zero-round usage compression can drain active memory. Preflight needs the newest batch.
+        if retain_rounds != 0:
+            self.prepare_entries_for_compression(retain_rounds)
+        for batch in atomic_entry_batches(self.active_entries)[:-1]:
+            if retain_rounds and fits_prompt(
+                self.messages(system_overlay=system_overlay, include_retrieved=False), tools, soft_cap_tokens
+            ):
+                break
+            self._move_prefix_to_old(len(batch))
         return len(self.old_entries)
 
     def move_entries_before_recent_rounds_to_old(self, retain_rounds: int) -> int:
         if retain_rounds < 0:
             raise ValueError("retain_rounds must be non-negative")
         boundary = recent_round_boundary(self.active_entries, retain_rounds)
-        moving = self.active_entries[:boundary]
-        if not moving:
-            return 0
-        self.old_entries.extend(moving)
+        self._move_prefix_to_old(boundary)
+        return boundary
+
+    def _move_prefix_to_old(self, boundary: int) -> None:
+        self.old_entries.extend(self.active_entries[:boundary])
         del self.active_entries[:boundary]
-        return len(moving)
 
     def _add(self, entry: MemoryEntry) -> None:
         self._capture(entry)
@@ -356,8 +373,6 @@ class SessionMemory:
         for memory in memories:
             block = f"- {memory.source} {memory.created_at} score={memory.score:.3f}: {memory.content}"
             if context_window_tokens is not None:
-                from .prompt_budget import fits_prompt
-
                 candidate = {
                     "role": "system",
                     "content": "Retrieved memory:\n" + "\n".join([*lines, block]),

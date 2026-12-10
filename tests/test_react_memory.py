@@ -6,8 +6,10 @@ import unittest
 from pathlib import Path
 from typing import Any
 
+from mikucli.langgraph_runtime import GraphAgentSession
 from mikucli.llm import AssistantMessage, TokenUsage, ToolCall
 from mikucli.memory import LongTermMemory, MemoryEntry, MemoryRetriever, MemoryType
+from mikucli.memory.prompt_budget import fits_prompt
 from mikucli.observability.recorder import LocalTraceRecorder
 from mikucli.observability.store import LocalTraceStore
 from mikucli.react import AgentSession
@@ -71,6 +73,52 @@ class FakeEmbeddingClient:
 
 
 class AgentSessionMemoryTests(unittest.TestCase):
+    def test_single_turn_preflight_compresses_until_tool_loop_fits_soft_cap(self) -> None:
+        for runtime in (AgentSession, GraphAgentSession):
+            with self.subTest(runtime=runtime.__name__), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                responses = []
+                for name in ("first", "second"):
+                    (root / name).write_text("x" * 2000, encoding="utf-8")
+                    call = ToolCall(id=name, name="read_file", arguments={"path": name})
+                    responses.append(AssistantMessage("", [call], {}, TokenUsage(total_tokens=1)))
+                client = FakeClient([
+                    *responses, _compression_response, AssistantMessage("done", [], {}, TokenUsage(total_tokens=1))
+                ])
+                session = runtime(
+                    client=client, model="test", workspace=root, tools=ToolRegistry(Workspace(root)),
+                    console=FakeConsole(), system_prompt="test", context_window_tokens=24000,
+                    context_soft_cap_tokens=8500, memory_retriever=MemoryRetriever(
+                        embedding_client=FakeEmbeddingClient(), embedding_model="test-embedding",
+                    ),
+                )
+
+                result = session.run_turn("Read both files. User prefers concise answers.")
+
+                self.assertEqual(result.final_answer, "done")
+                summary, = session.memory.summary_entries
+                self.assertEqual(summary.metadata["source_entry_count"], 3)
+                prompt = client.requests[-1]
+                self.assertTrue(fits_prompt(prompt, session.model_tools.schemas(), session.context_soft_cap_tokens))
+                self.assertEqual([msg["role"] for msg in prompt if msg["role"] != "system"], ["assistant", "tool"])
+                self.assertEqual(prompt[-2]["tool_calls"][0]["id"], "second")
+                self.assertEqual(prompt[-1]["tool_call_id"], "second")
+
+    def test_oversized_only_batch_stops_before_compression_or_chat(self) -> None:
+        for retain_rounds in (0, 3):
+            with self.subTest(retain_rounds=retain_rounds), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                client = FakeClient([])
+                session = AgentSession(
+                    client=client, model="test", workspace=root, tools=ToolRegistry(Workspace(root)),
+                    console=FakeConsole(), system_prompt="test", context_window_tokens=8000,
+                    retain_recent_rounds=retain_rounds,
+                )
+                result = session.run_turn("x" * 2200)
+                self.assertEqual(result.reason, "context_window_exceeded")
+                self.assertEqual(client.requests, [])
+                self.assertEqual(len(session.memory.active_entries), 1)
+
     def test_stop_request_prevents_the_next_model_call(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

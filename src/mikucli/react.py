@@ -307,9 +307,15 @@ class AgentSession:
         ledger = self.memory.ledger.message()
         check_prompt([required[0], *([ledger] if ledger else [])], tool_schemas, self.context_window_tokens)
         if not fits_prompt(required, tool_schemas, self.context_soft_cap_tokens):
-            # Preflight compression uses the same checked commit as usage-triggered compression.
-            usage = TokenUsage(total_tokens=estimate_prompt_tokens(required, tool_schemas))
-            self._maybe_compress_context(usage, run_log, trace_id=trace_id, parent_span_id=parent_span_id, force=True)
+            staged = self.memory.stage_entries_to_fit_soft_cap(
+                retain_rounds=self.retain_recent_rounds, system_overlay=overlay,
+                tools=tool_schemas, soft_cap_tokens=self.context_soft_cap_tokens,
+            )
+            if staged:
+                remaining = self.memory.messages(system_overlay=overlay, include_retrieved=False)
+                check_prompt(remaining, tool_schemas, self.context_window_tokens)
+                usage = TokenUsage(total_tokens=estimate_prompt_tokens(required, tool_schemas))
+                self._maybe_compress_context(usage, run_log, trace_id=trace_id, parent_span_id=parent_span_id, force=True)
         return self.memory.messages(query=task_prompt, system_overlay=overlay,
                                     context_window_tokens=self.context_window_tokens,
                                     context_soft_cap_tokens=self.context_soft_cap_tokens, tools=tool_schemas)
@@ -341,6 +347,8 @@ class AgentSession:
         status = "ok"
         span_attributes: dict[str, Any] = {}
         try:
+            if not force:
+                self.memory.prepare_entries_for_compression(self.retain_recent_rounds)
             self._compress_context(usage, run_log, ratio, span_attributes)
         except BaseException as exc:
             status = "error"
@@ -356,7 +364,7 @@ class AgentSession:
         ratio: float,
         span_attributes: dict[str, Any],
     ) -> None:
-        compressible_entry_count = self.memory.prepare_entries_for_compression(self.retain_recent_rounds)
+        compressible_entry_count = len(self.memory.old_entries)
         summary = self.memory.compress_old_entries(self.context_compressor)
         if summary is None:
             span_attributes["memory.compressed"] = False

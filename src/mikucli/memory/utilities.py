@@ -100,6 +100,20 @@ def entry_has_tool_calls(entry: MemoryEntry) -> bool:
     return any(message.get("tool_calls") for message in entry.messages)
 
 
+def atomic_entry_batches(entries: list[MemoryEntry]) -> list[list[MemoryEntry]]:
+    batches: list[list[MemoryEntry]] = []
+    for entry in entries:
+        if (
+            entry.type == MemoryType.TOOL_RESULT
+            and batches
+            and entry_has_tool_calls(batches[-1][0])
+        ):
+            batches[-1].append(entry)
+        else:
+            batches.append([entry])
+    return batches
+
+
 def messages_text(messages: list[dict[str, Any]]) -> str:
     parts: list[str] = []
     for message in messages:

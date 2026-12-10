@@ -88,6 +88,46 @@ class SessionMemoryTests(unittest.TestCase):
         self.assertEqual([entry.content for entry in memory.active_entries], ["second", "third"])
         self.assertEqual([entry.content for entry in memory.old_entries], ["first"])
 
+    def test_early_compression_preserves_fifo_evictions(self) -> None:
+        memory = SessionMemory({"role": "system", "content": "system"}, max_active_entries=10)
+        memory.add_conversation({"role": "user", "content": "task"})
+        for index in range(15):
+            memory.add_conversation({"role": "assistant", "content": str(index)})
+        old = memory.old_entries.copy()
+        active = memory.active_entries.copy()
+
+        self.assertEqual(memory.prepare_entries_for_compression(3), 6)
+        self.assertEqual(memory.old_entries, old)
+        self.assertEqual(memory.active_entries, active)
+
+    def test_single_turn_compression_keeps_three_complete_tool_batches(self) -> None:
+        memory = SessionMemory({"role": "system", "content": "system"})
+        self.addCleanup(memory.archive.close)
+        memory.add_conversation({"role": "user", "content": "inspect files"})
+        for index in range(4):
+            ids = [f"call_{index}_a", f"call_{index}_b"]
+            memory.add_conversation({"role": "assistant", "tool_calls": [{"id": id_} for id_ in ids]})
+            for call_id in ids:
+                memory.add_tool_result(
+                    {"role": "tool", "tool_call_id": call_id, "content": "ok"},
+                    tool_name="read_file", ok=True, content="ok",
+                )
+        entries = memory.active_entries.copy()
+
+        self.assertEqual(memory.prepare_entries_for_compression(3), 4)
+        self.assertEqual(memory.old_entries, entries[:4])
+        self.assertEqual(memory.active_entries, entries[4:])
+        summary = memory.compress_old_entries(StaticCompressor())
+        assert summary is not None
+        self.assertEqual(summary.metadata["source_entry_count"], 4)
+
+    def test_early_multi_turn_compression_keeps_the_latest_user_turn(self) -> None:
+        memory = SessionMemory({"role": "system", "content": "system"})
+        for role, content in [("user", "first"), ("assistant", "done"), ("user", "second")]:
+            memory.add_conversation({"role": role, "content": content}, content=content)
+        self.assertEqual(memory.prepare_entries_for_compression(3), 2)
+        self.assertEqual([entry.content for entry in memory.active_entries], ["second"])
+
     def test_compress_old_entries_retains_summary(self) -> None:
         memory = SessionMemory({"role": "system", "content": "system"}, max_active_entries=1)
         memory.add_conversation({"role": "user", "content": "first"}, content="first")
