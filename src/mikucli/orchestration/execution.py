@@ -22,12 +22,17 @@ class StepExecutor:
     def __init__(self, session: Any) -> None:
         self.session = session
 
+    def _add_event(self, run_log: RunLog, event_type: str, **payload: Any) -> None:
+        with self.session._run_log_lock:
+            run_log.add_event(event_type, **payload)
+
     def execute_steps(
         self,
         task_prompt: str,
         steps: list[ExecutionStep],
         run_log: RunLog,
         *,
+        session_context: str = "",
         active_skill: Skill | None = None,
         trace_id: str = "",
         workflow_span_id: str = "",
@@ -41,7 +46,7 @@ class StepExecutor:
             raise_if_stop_requested(stop_requested)
             skipped = self._skip_blocked_steps(step_by_id, remaining)
             for step in skipped:
-                run_log.add_event("step_skipped", step_id=step.id, reason=step.skipped_reason)
+                self._add_event(run_log, "step_skipped", step_id=step.id, reason=step.skipped_reason)
             remaining.difference_update(step.id for step in skipped)
 
             ready = [
@@ -54,7 +59,7 @@ class StepExecutor:
                     step = step_by_id[step_id]
                     step.status = "skipped"
                     step.skipped_reason = "No executable dependency batch remained."
-                    run_log.add_event("step_skipped", step_id=step.id, reason=step.skipped_reason)
+                    self._add_event(run_log, "step_skipped", step_id=step.id, reason=step.skipped_reason)
                 break
 
             workers = self.session._workers()
@@ -81,6 +86,7 @@ class StepExecutor:
                             trace_id,
                             workflow_span_id,
                             stop_requested,
+                            session_context=session_context,
                         ): step
                         for step, worker, worker_id in assignments
                     }
@@ -93,7 +99,7 @@ class StepExecutor:
                         except Exception as exc:  # pragma: no cover - defensive worker-thread guard.
                             step.status = "failed"
                             step.feedback = f"Step execution raised {type(exc).__name__}: {exc}"
-                            run_log.add_event("step_failed", step_id=step.id, error=step.feedback)
+                            self._add_event(run_log, "step_failed", step_id=step.id, error=step.feedback)
             remaining.difference_update(step.id for step in ready)
 
     def dependency_context(self, step: ExecutionStep) -> str:
@@ -121,6 +127,7 @@ class StepExecutor:
         trace_id: str = "",
         workflow_span_id: str = "",
         stop_requested: Callable[[], bool] | None = None,
+        session_context: str = "",
     ) -> None:
         session = self.session
         step_span_id = session.trace_recorder.start_span(
@@ -144,6 +151,7 @@ class StepExecutor:
                 raise_if_stop_requested(stop_requested)
                 worker_result = self._run_worker_step(
                     task_prompt=task_prompt,
+                    session_context=session_context,
                     step=step,
                     dependency_context=self.dependency_context(step),
                     worker=worker,
@@ -159,6 +167,7 @@ class StepExecutor:
                 raise_if_stop_requested(stop_requested)
                 decision = self._review_step_result(
                     task_prompt=task_prompt,
+                    session_context=session_context,
                     step=step,
                     worker_result=worker_result,
                     reviewer=reviewer,
@@ -179,7 +188,8 @@ class StepExecutor:
                         "review.issue_count": len(decision.issues),
                     },
                 )
-                run_log.add_event(
+                self._add_event(
+                    run_log,
                     "step_reviewed",
                     step_id=step.id,
                     attempt=attempt,
@@ -204,7 +214,8 @@ class StepExecutor:
             raise
         finally:
             worker.clear_chat_history()
-            run_log.add_event(
+            self._add_event(
+                run_log,
                 "subagent_chat_history_cleared",
                 step_id=step.id,
                 worker=worker_id,
@@ -236,13 +247,14 @@ class StepExecutor:
         trace_id: str = "",
         step_span_id: str = "",
         stop_requested: Callable[[], bool] | None = None,
+        session_context: str = "",
     ) -> str:
         session = self.session
         step.status = "running"
         step.attempts = attempt
         session.console.progress(f"{worker_id} executing [{step.id}]: {step.title or step.task}")
         worker_result = worker.run_turn(
-            session._worker_task(task_prompt, step, attempt, feedback, dependency_context),
+            session._worker_task(task_prompt, step, attempt, feedback, dependency_context, session_context),
             active_skill=active_skill,
             trace_id=trace_id,
             parent_span_id=step_span_id,
@@ -257,10 +269,13 @@ class StepExecutor:
             session_mode="multi_agent",
             stop_requested=stop_requested,
         )
+        with session._run_log_lock:
+            run_log.add_changed_paths(worker_result.changed_paths)
         raise_if_stop_requested(stop_requested)
         require_success(worker_result)
         step.result = worker_result.final_answer
-        run_log.add_event(
+        self._add_event(
+            run_log,
             "step_worker_result",
             step_id=step.id,
             worker=worker_id,
@@ -282,13 +297,14 @@ class StepExecutor:
         trace_id: str = "",
         step_span_id: str = "",
         stop_requested: Callable[[], bool] | None = None,
+        session_context: str = "",
     ) -> ReviewDecision:
         session = self.session
         session.console.progress(f"reviewer reviewing the results of [{step.id}]")
         with session._reviewer_lock:
             try:
                 review_result = reviewer.run_turn(
-                    session._review_task(task_prompt, step, worker_result),
+                    session._review_task(task_prompt, step, worker_result, session_context),
                     active_skill=active_skill,
                     trace_id=trace_id,
                     parent_span_id=step_span_id,
@@ -310,7 +326,8 @@ class StepExecutor:
         decision = parse_review_decision(review_result.final_answer)
         step.review_summary = decision.summary
         step.feedback = decision.problems
-        run_log.add_event(
+        self._add_event(
+            run_log,
             "step_review_result",
             step_id=step.id,
             attempt=attempt,

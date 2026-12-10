@@ -9,9 +9,11 @@ import threading
 import unittest
 from contextlib import closing
 from typing import Any
+from unittest.mock import patch
 
 from mikucli.codebase.types import SearchResult
 from mikucli.llm import AssistantMessage, TokenUsage, ToolCall
+from mikucli.memory import LongTermMemory, MemoryEntry, MemoryType
 from mikucli.multi_agent import (
     DEFAULT_SUBAGENTS,
     OrchestratorSession,
@@ -88,6 +90,24 @@ class RoutingFakeClient:
                 )
             )
         return _message("unexpected request")
+
+
+class WritingWorkerClient(RoutingFakeClient):
+    def chat(self, *, messages: list[dict[str, Any]], **kwargs: Any) -> AssistantMessage:
+        if "worker subagent" in messages[0]["content"]:
+            if messages[-1]["role"] == "tool":
+                return _message("Files written.")
+            prompt = messages[-1]["content"]
+            step = _step_id_from_prompt(prompt)
+            attempt = prompt.split("Attempt: ", 1)[1].split()[0]
+            paths = [f"{step}-{attempt}.txt", "shared.txt"]
+            return AssistantMessage(
+                content="",
+                tool_calls=[ToolCall(path, "write_file", {"path": path, "content": step}) for path in paths],
+                raw={},
+                token_usage=TokenUsage(total_tokens=1),
+            )
+        return super().chat(messages=messages, **kwargs)
 
 
 class ReviewerToolThenApproveClient(RoutingFakeClient):
@@ -294,6 +314,139 @@ class ConcurrencyTrackingTools:
 
 
 class MultiAgentTests(unittest.TestCase):
+    def test_changed_paths_include_parallel_writes_and_rejected_attempts(self) -> None:
+        plan = {"steps": [{"id": step, "task": "Write files."} for step in ("one", "two")]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            store = LocalTraceStore(root / ".mikucli" / "observability", mode="sqlite")
+            session = OrchestratorSession(
+                client=WritingWorkerClient(plan, failing_steps={"two"}),
+                model="test-model", workspace=root, console=FakeConsole(),
+                tools=ToolRegistry(Workspace(root), confirm_tool=lambda _: True),
+                trace_recorder=LocalTraceRecorder(store),
+            )
+
+            result = session.run_turn("Write the files.")
+
+            self.assertIn("one [passed]", result.final_answer)
+            self.assertIn("two [failed]", result.final_answer)
+            self.assertCountEqual(result.changed_paths, ["one-1.txt", "two-1.txt", "two-2.txt", "shared.txt"])
+            self.assertTrue(all((root / path).is_file() for path in result.changed_paths))
+            log = json.loads(result.log_path.read_text(encoding="utf-8"))
+            self.assertEqual(log["changed_paths"], result.changed_paths)
+            with closing(sqlite3.connect(store.sqlite_path)) as db:
+                rows = db.execute(
+                    "select attributes_json from traces where trace_id = ? union all "
+                    "select attributes_json from spans where trace_id = ? and name in ('agent.session', 'orchestrator.workflow')",
+                    (log["metadata"]["trace_id"], log["metadata"]["trace_id"]),
+                ).fetchall()
+            self.assertEqual(len(rows), 3)
+            for (attributes,) in rows:
+                self.assertEqual(json.loads(attributes)["changed_paths"], result.changed_paths)
+
+    def test_changed_paths_survive_worker_hitting_step_limit_after_write(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            session = OrchestratorSession(
+                client=WritingWorkerClient({"steps": [{"id": "one", "task": "Write files."}]}),
+                model="test-model", workspace=root, console=FakeConsole(), max_steps=1,
+                tools=ToolRegistry(Workspace(root), confirm_tool=lambda _: True),
+            )
+            result = session.run_turn("Write the files.")
+            self.assertEqual(result.reason, "max_steps")
+            self.assertCountEqual(result.changed_paths, ["one-1.txt", "shared.txt"])
+
+    def test_followup_shares_prior_context_with_all_roles_and_clears_planner(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = RoutingFakeClient({"steps": [{"id": "one", "task": "Document the format."}]})
+            session = OrchestratorSession(
+                client=client, model="test-model", workspace=root, console=FakeConsole(),
+                tools=ToolRegistry(Workspace(root)),
+            )
+            instruction = "Keep all column names uppercase."
+            first = session.run_turn(instruction)
+            self.assertEqual(first.status, "succeeded")
+            self.assertTrue(all("Prior session context:" not in m[-1]["content"] for m in client.requests))
+            self.assert_chat_history_empty(session._planner())
+            client.requests.clear()
+
+            second = session.run_turn("Continue documenting.")
+
+            self.assertEqual(second.status, "succeeded")
+            self.assertEqual([role for role, _ in client.tool_requests[-3:]], ["planner", "worker", "reviewer"])
+            self.assertEqual(len(client.requests), 3)
+            for messages in client.requests:
+                prompt, context = messages[-1]["content"].split("Prior session context:\n")
+                self.assertIn("Continue documenting.", prompt)
+                self.assertIn(instruction, context)
+                self.assertEqual(context.count(first.final_answer), 1)
+                self.assertNotIn("Continue documenting.", context)
+            self.assert_chat_history_empty(session._planner())
+
+    def test_long_term_memory_reaches_first_turn_without_retriever(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            memory = LongTermMemory(root / "facts.sqlite3")
+            memory.save("The service is named Juniper.")
+            client = RoutingFakeClient({"steps": [{"id": "one", "task": "Name the service."}]})
+            session = OrchestratorSession(
+                client=client, model="test-model", workspace=root, console=FakeConsole(),
+                tools=ToolRegistry(Workspace(root)), long_term_memory=memory,
+            )
+            result = session.run_turn("Identify this service.")
+            self.assertEqual(result.status, "succeeded", result.final_answer)
+            self.assertEqual(len(client.requests), 3)
+            for messages in client.requests:
+                context = messages[-1]["content"].split("Prior session context:\n")[1]
+                self.assertIn("The service is named Juniper.", context)
+
+    def test_active_ledger_reaches_planner_with_no_conversation_entries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = DirectPlannerAnswerClient("Done.")
+            session = OrchestratorSession(
+                client=client, model="test-model", workspace=root, console=FakeConsole(),
+                tools=ToolRegistry(Workspace(root)),
+            )
+            session.memory.ledger.capture(MemoryEntry(
+                MemoryType.CONVERSATION, [{"role": "user", "content": "Preserve column order."}],
+            ))
+            result = session.run_turn("Continue.")
+            self.assertEqual(result.status, "succeeded", result.final_answer)
+            context = client.requests[0][-1]["content"].split("Prior session context:\n")[1]
+            self.assertIn("Preserve column order.", context)
+
+    def test_preflight_compresses_prior_entries_before_planning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            client = DirectPlannerAnswerClient("Done.")
+            session = OrchestratorSession(
+                client=client, model="test-model", workspace=root, console=FakeConsole(),
+                tools=ToolRegistry(Workspace(root)), context_soft_cap_tokens=12000,
+            )
+            session.memory.add_fact("older evidence " * 1000)
+            session.memory.add_conversation({"role": "user", "content": "Keep the previous format."})
+
+            def summarize(instruction, content):
+                if "covered_parts" in instruction:
+                    return json.dumps({
+                        "summary": "Earlier work archived.",
+                        "covered_parts": [part["part_id"] for part in json.loads(content)],
+                        "records": [], "durable_facts": [],
+                    })
+                return "Earlier work archived."
+
+            with patch.object(session.context_compressor, "_ask_llm", side_effect=summarize):
+                result = session.run_turn("Continue.")
+
+            self.assertEqual(result.status, "succeeded", result.final_answer)
+            self.assertEqual(len(session.memory.summary_entries), 1)
+            prompt = client.requests[0][-1]["content"]
+            self.assertIn("Earlier work archived.", prompt)
+            self.assertIn("Keep the previous format.", prompt)
+            self.assertNotIn("older evidence", prompt)
+
     def test_active_skill_reaches_planner_worker_and_reviewer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -385,6 +538,11 @@ class MultiAgentTests(unittest.TestCase):
             result = session.run_turn("Inspect the issue.")
 
             self.assertEqual(client.planner_attempts, 2)
+            repair_history = client.requests[1][:-1]
+            self.assertTrue(any(
+                msg["role"] == "assistant" and "placeholder" in msg["content"] for msg in repair_history
+            ))
+            self.assert_chat_history_empty(session._planner())
             self.assertIn("step-1 [passed]", result.final_answer)
             self.assertNotIn("placeholder", result.final_answer)
             self.assertIn("planner repairing invalid plan", console.progress_messages)
@@ -576,7 +734,7 @@ class MultiAgentTests(unittest.TestCase):
             self.assertIs(worker_1_tools, worker_2_tools)
             self.assertIs(session.subagents["planner-1"].tools.base_tools, worker_1_tools)  # type: ignore[attr-defined]
 
-    def test_denied_approval_is_not_replayed_across_subagents(self) -> None:
+    def test_clear_chat_history_resets_team_memories_and_shared_denials(self) -> None:
         approvals: list[Any] = []
 
         def deny(request: Any) -> bool:
@@ -604,7 +762,13 @@ class MultiAgentTests(unittest.TestCase):
             self.assertIn("not repeated", reviewer_result.content)
             self.assertEqual(len(approvals), 1)
 
-            session.team_tools.reset_denied_calls()
+            for agent in (session, *session.subagents.values()):
+                agent.memory.add_conversation({"role": "user", "content": "Keep this constraint."})
+                self.assertTrue(agent.memory.ledger.records)
+            session.clear_chat_history()
+            for agent in (session, *session.subagents.values()):
+                self.assert_chat_history_empty(agent)
+                self.assertFalse(agent.memory.ledger.records)
             session.subagents["reviewer-1"].tools.invoke("read_file", {"path": ".env"})
             self.assertEqual(len(approvals), 2)
 

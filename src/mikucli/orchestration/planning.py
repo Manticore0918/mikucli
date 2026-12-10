@@ -12,6 +12,7 @@ from mikucli.skills import Skill
 
 from .models import ExecutionStep
 from .parsing import parse_execution_plan
+from .prompts import prior_session_context_block
 
 if TYPE_CHECKING:
     from mikucli.multi_agent import OrchestratorSession
@@ -34,6 +35,7 @@ class PlanCoordinator:
         task_prompt: str,
         run_log: RunLog,
         *,
+        session_context: str = "",
         active_skill: Skill | None = None,
         trace_id: str = "",
         workflow_span_id: str = "",
@@ -51,10 +53,11 @@ class PlanCoordinator:
         planner_answer = ""
         planner_attempts = 1
         span_ended = False
+        planner = None
         try:
             planner = session._planner()
             planner_result = planner.run_turn(
-                _planner_task(task_prompt),
+                _planner_task(task_prompt, session_context),
                 active_skill=active_skill,
                 trace_id=trace_id,
                 parent_span_id=plan_span_id,
@@ -123,6 +126,8 @@ class PlanCoordinator:
             span_ended = True
             raise
         finally:
+            if planner is not None:
+                planner.clear_chat_history()
             if not span_ended:
                 session.trace_recorder.end_span(
                     plan_span_id,
@@ -141,10 +146,11 @@ class PlanCoordinator:
         }
 
 
-def _planner_task(task_prompt: str) -> str:
+def _planner_task(task_prompt: str, session_context: str = "") -> str:
     return (
         "Create the execution plan for this task. Return only the required JSON object.\n\n"
         f"Task:\n{task_prompt}"
+        f"{prior_session_context_block(session_context)}"
     )
 
 

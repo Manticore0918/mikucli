@@ -17,10 +17,12 @@ from .config import (
     resolve_context_soft_cap,
 )
 from .llm import ModelClient
-from .memory.tool_spill import validate_tool_inline_bytes
 from .logs import RunLog, RunLogWriter, new_session_id
-from .memory import LongTermMemory, MemoryRetriever, SessionMemory
+from .memory import LongTermMemory, MapReduceContextCompressor, MemoryRetriever, SessionMemory
 from .memory.archive import SessionArchive
+from .memory.prompt_budget import check_prompt, fits_prompt, output_reserve
+from .memory.tool_spill import validate_tool_inline_bytes
+from .memory.utilities import messages_text
 from .observability import TraceRecorder, create_trace_recorder
 from .orchestration import (
     DEFAULT_SUBAGENTS,
@@ -39,6 +41,7 @@ from .orchestration import (
     subagent_system_prompt,
     summarize_execution,
 )
+from .orchestration.prompts import prior_session_context_block
 from .react import AgentSession, Console, SessionResult, ToolSet
 from .run_control import RunLimits, managed_turn
 from .skills import Skill
@@ -76,6 +79,15 @@ class OrchestratorSession:
         self.context_soft_cap_tokens = resolve_context_soft_cap(
             context_window_tokens, context_soft_cap_tokens
         )
+        self.compression_threshold = compression_threshold
+        self.retain_recent_rounds = retain_recent_rounds
+        self.long_term_memory = long_term_memory
+        self.context_compressor = MapReduceContextCompressor(
+            client=client,
+            model=model,
+            long_term_memory=long_term_memory,
+            chunk_chars=min(6000, max(256, (context_window_tokens - output_reserve(context_window_tokens) - 2500) // 2)),
+        )
         self.max_tool_inline_bytes = validate_tool_inline_bytes(max_tool_inline_bytes)
         self.run_limits = run_limits or RunLimits()
         self.workspace = workspace
@@ -85,6 +97,7 @@ class OrchestratorSession:
         self.trace_recorder = trace_recorder or create_trace_recorder(workspace)
         self.log_writer = RunLogWriter(workspace)
         self._reviewer_lock = Lock()
+        self._run_log_lock = Lock()
         self._current_step_by_id: dict[str, ExecutionStep] = {}
         self._plan_coordinator = PlanCoordinator(self)
         self._step_executor = StepExecutor(self)
@@ -118,6 +131,12 @@ class OrchestratorSession:
             )
             for spec in subagents
         }
+
+    def clear_chat_history(self) -> None:
+        self.memory.clear()
+        for agent in self.subagents.values():
+            agent.clear_chat_history()
+        self.team_tools.reset_denied_calls()
 
     def request_stop(self) -> None:
         stop = getattr(self.team_tools, "stop_current_process", None)
@@ -177,11 +196,16 @@ class OrchestratorSession:
         trace_attributes: dict[str, Any] = {}
         try:
             run_log.add_event("agent_started", agent="orchestrator")
+            raise_if_stop_requested(stop_requested)
+            session_context = self._prepare_session_context(
+                task_prompt, run_log, trace_id=trace_id, parent_span_id=workflow_span_id
+            )
             self.memory.add_conversation({"role": "user", "content": task_prompt}, content=task_prompt)
             try:
                 planning = self._plan_coordinator.create_plan(
                     task_prompt,
                     run_log,
+                    session_context=session_context,
                     active_skill=active_skill,
                     trace_id=trace_id,
                     workflow_span_id=workflow_span_id,
@@ -196,6 +220,7 @@ class OrchestratorSession:
                         task_prompt,
                         steps,
                         run_log,
+                        session_context=session_context,
                         active_skill=active_skill,
                         trace_id=trace_id,
                         workflow_span_id=workflow_span_id,
@@ -236,10 +261,50 @@ class OrchestratorSession:
             raise
         finally:
             trace_attributes["final_answer.length"] = len(final_answer)
+            trace_attributes["changed_paths"] = list(run_log.changed_paths)
             trace_status = trace_outcome(run_log, trace_status, trace_attributes)
             self.trace_recorder.end_span(workflow_span_id, status=trace_status, attributes=trace_attributes)
             self.trace_recorder.end_span(agent_span_id, status=trace_status, attributes=trace_attributes)
             self.trace_recorder.end_trace(trace_id, status=trace_status, attributes=trace_attributes)
+
+    def _prepare_session_context(
+        self, task_prompt: str, run_log: RunLog, *, trace_id: str = "", parent_span_id: str = ""
+    ) -> str:
+        memory = self.memory
+        if not (
+            memory.active_entries
+            or memory.old_entries
+            or memory.summary_entries
+            or memory.ledger.records
+            or (self.long_term_memory is not None and self.long_term_memory.records)
+        ):
+            return ""
+
+        if not fits_prompt(memory.messages(include_retrieved=False), [], self.context_soft_cap_tokens):
+            staged = memory.stage_entries_to_fit_soft_cap(
+                retain_rounds=self.retain_recent_rounds, system_overlay="", tools=[],
+                soft_cap_tokens=self.context_soft_cap_tokens,
+            )
+            if staged:
+                check_prompt(memory.messages(include_retrieved=False), [], self.context_window_tokens)
+                summary = memory.compress_old_entries(self.context_compressor)
+                if summary is not None:
+                    run_log.add_event("memory_compressed", **summary.metadata)
+                    if trace_id:
+                        self.trace_recorder.add_event(parent_span_id, "memory.compressed", summary.metadata)
+
+        history = memory.messages(
+            query=task_prompt if memory.retriever is not None else None,
+            context_window_tokens=self.context_window_tokens,
+            context_soft_cap_tokens=self.context_soft_cap_tokens,
+        )[1:]
+        duplicate_facts = {
+            f"Session fact: {message['content']}" for message in history if message["role"] == "assistant"
+        }
+        return messages_text([
+            message for message in history
+            if message["role"] != "system" or message["content"] not in duplicate_facts
+        ])
 
     def _execute_steps(
         self,
@@ -247,6 +312,7 @@ class OrchestratorSession:
         steps: list[ExecutionStep],
         run_log: RunLog,
         *,
+        session_context: str = "",
         active_skill: Skill | None = None,
         trace_id: str = "",
         workflow_span_id: str = "",
@@ -256,6 +322,7 @@ class OrchestratorSession:
             task_prompt,
             steps,
             run_log,
+            session_context=session_context,
             active_skill=active_skill,
             trace_id=trace_id,
             workflow_span_id=workflow_span_id,
@@ -302,6 +369,7 @@ class OrchestratorSession:
         attempt: int,
         feedback: str,
         dependency_context: str = "",
+        session_context: str = "",
     ) -> str:
         feedback_block = f"\nReviewer feedback to address:\n{feedback}\n" if feedback else ""
         dependency_block = (
@@ -316,19 +384,23 @@ class OrchestratorSession:
             f"Attempt: {attempt} of {self.max_step_attempts}."
             f"{dependency_block}"
             f"{feedback_block}"
+            f"{prior_session_context_block(session_context)}"
         )
 
     def _dependency_context(self, step: ExecutionStep) -> str:
         return self._step_executor.dependency_context(step)
 
     @staticmethod
-    def _review_task(task_prompt: str, step: ExecutionStep, worker_result: str) -> str:
+    def _review_task(
+        task_prompt: str, step: ExecutionStep, worker_result: str, session_context: str = ""
+    ) -> str:
         return (
             "Review this completed execution step. Return only the required JSON review object.\n\n"
             f"Original task:\n{task_prompt}\n\n"
             f"ExecutionStep {step.id}: {step.title or step.id}\n"
             f"{step.task}\n\n"
             f"Worker result:\n{worker_result}"
+            f"{prior_session_context_block(session_context)}"
         )
 __all__ = [
     "DEFAULT_SUBAGENTS",

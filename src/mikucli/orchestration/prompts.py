@@ -11,6 +11,10 @@ Do not reveal raw internal reasoning or chain-of-thought.
 """
 
 
+def prior_session_context_block(session_context: str) -> str:
+    return f"\nPrior session context:\n{session_context}\n" if session_context else ""
+
+
 def orchestrator_system_prompt(subagents: tuple[SubAgentSpec, ...] = DEFAULT_SUBAGENTS) -> str:
     roster = "\n".join(f"- {agent.id} ({agent.role}): {agent.purpose}" for agent in subagents)
     return f"""You are mikucli's orchestrator, the main agent for the user's session.

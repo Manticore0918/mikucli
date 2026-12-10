@@ -162,11 +162,12 @@ class AgentSession:
             run_log.add_event("agent_started", agent=self.agent_name)
             self.memory.add_conversation({"role": "user", "content": task_prompt}, content=task_prompt)
             run_log.add_event("user_message", content=task_prompt)
+            query = None if session_mode == "multi_agent" and self.memory.retriever is None else task_prompt
             for turn_index in range(self.max_steps):
                 raise_if_stop_requested(stop_requested)
                 self.console.progress("Thinking....")
                 tool_schemas = self.model_tools.schemas()
-                messages = self._prepare_model_messages(task_prompt, active_skill, tool_schemas,
+                messages = self._prepare_model_messages(query, active_skill, tool_schemas,
                                                         run_log, trace_id, agent_span_id)
                 llm_span_id = self.trace_recorder.start_span(
                     trace_id=trace_id,
@@ -299,7 +300,7 @@ class AgentSession:
         run_log.final_answer = final_answer
         return self.log_writer.write(run_log)
 
-    def _prepare_model_messages(self, task_prompt: str, active_skill: Skill | None,
+    def _prepare_model_messages(self, query: str | None, active_skill: Skill | None,
                                 tool_schemas: list[dict], run_log: RunLog,
                                 trace_id: str = "", parent_span_id: str = "") -> list[dict]:
         overlay = active_skill.system_overlay() if active_skill is not None else ""
@@ -316,7 +317,7 @@ class AgentSession:
                 check_prompt(remaining, tool_schemas, self.context_window_tokens)
                 usage = TokenUsage(total_tokens=estimate_prompt_tokens(required, tool_schemas))
                 self._maybe_compress_context(usage, run_log, trace_id=trace_id, parent_span_id=parent_span_id, force=True)
-        return self.memory.messages(query=task_prompt, system_overlay=overlay,
+        return self.memory.messages(query=query, system_overlay=overlay,
                                     context_window_tokens=self.context_window_tokens,
                                     context_soft_cap_tokens=self.context_soft_cap_tokens, tools=tool_schemas)
 
