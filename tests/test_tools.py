@@ -17,6 +17,7 @@ from mikucli.tools import (
     ToolRegistry,
     ToolRiskLevel,
 )
+from mikucli.tools.helpers import extract_leading_env_assignments
 from mikucli.workspace import Workspace
 
 
@@ -248,6 +249,45 @@ class ToolTests(unittest.TestCase):
             self.assertTrue(result.ok, result.content)
             self.assertEqual(result.content.strip(), "ok")
 
+    def test_extract_leading_env_assignments(self) -> None:
+        cases = [
+            ("FOO=bar", {"FOO": "bar"}),
+            ('FOO="bar"', {"FOO": "bar"}),
+            ('MSG="hello world"', {"MSG": "hello world"}),
+            ("MSG='hello world'", {"MSG": "hello world"}),
+            ("""A="hello "'world'""", {"A": "hello world"}),
+            ("""A="" B='' C=""", {"A": "", "B": "", "C": ""}),
+            ('A=1\tB="two three"', {"A": "1", "B": "two three"}),
+            (r"""A=hello\ world\"\'\\end""", {"A": "hello world\"'\\end"}),
+            (r'A="a\"b\\c"', {"A": 'a"b\\c'}),
+            (r"A='a\b\\c'", {"A": r"a\b\\c"}),
+            (r'PYTHONPATH=src\sub WIN_DIR="C:\temp\dir"', {"PYTHONPATH": r"src\sub", "WIN_DIR": r"C:\temp\dir"}),
+            ('A=";|&<>"', {"A": ";|&<>"}),
+        ]
+        command = 'python  "my app.py" | more'
+        for prefix, expected_env in cases:
+            with self.subTest(prefix=prefix):
+                self.assertEqual(extract_leading_env_assignments(f"  {prefix}\t{command}  "), (command, expected_env))
+
+    def test_extract_leading_env_assignments_preserves_shell_input(self) -> None:
+        cases = [
+            "  python app.py  ",
+            "9INVALID=value cmd",
+            'MSG="unterminated python app.py',
+            "A=1 MSG='unterminated python app.py",
+            "FOO=bar",
+            "A=1 B=2",
+            "A=1 B=2 && python app.py",
+            "A=1 ; cmd",
+            "A=1 | cmd",
+            "A=1 >out",
+        ]
+        for operator in ";|&<>":
+            cases.append(f"A=1 B=value{operator}other cmd")
+        for command in cases:
+            with self.subTest(command=command):
+                self.assertEqual(extract_leading_env_assignments(command), (command.strip(), {}))
+
     def test_run_shell_accepts_posix_style_leading_env_assignment(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tools = ToolRegistry(Workspace(Path(tmp)), confirm_tool=lambda _: True)
@@ -262,6 +302,18 @@ class ToolTests(unittest.TestCase):
 
             self.assertTrue(result.ok, result.content)
             self.assertEqual(result.content.strip(), "ok")
+
+    def test_run_shell_passes_quoted_leading_env_to_subprocess(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = ToolRegistry(Workspace(Path(tmp)), confirm_tool=lambda _: True)
+            command = (
+                r'MSG="hello world" WIN_DIR="C:\temp\dir" '
+                f'"{sys.executable}" -c "import os; print(os.environ[\'MSG\']); print(os.environ[\'WIN_DIR\'])"'
+            )
+            result = tools.invoke("run_shell", {"command": command, "reason": "verify quoted environment values"})
+
+            self.assertTrue(result.ok, result.content)
+            self.assertEqual(result.content.splitlines(), ["hello world", r"C:\temp\dir"])
 
     def test_list_files_omits_internal_files(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

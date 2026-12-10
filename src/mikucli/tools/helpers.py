@@ -59,16 +59,49 @@ def large_file_message(path: str, *, total_lines: int, total_chars: int) -> str:
     )
 
 
+_ENV_ASSIGNMENT = re.compile(r"([A-Za-z_][A-Za-z0-9_]*)=")
+
+
 def extract_leading_env_assignments(command: str) -> tuple[str, dict[str, str]]:
+    original = command.strip()
     env: dict[str, str] = {}
-    remaining = command.strip()
-    while True:
-        match = re.match(r"^([A-Za-z_][A-Za-z0-9_]*)=([^\s]+)\s+(.+)$", remaining, flags=re.DOTALL)
-        if match is None:
-            break
-        env[match.group(1)] = match.group(2)
-        remaining = match.group(3).strip()
-    return remaining, env
+    idx = 0
+    while match := _ENV_ASSIGNMENT.match(original, idx):
+        idx = match.end()
+        value: list[str] = []
+        quote = None
+        while idx < len(original):
+            ch = original[idx]
+            if quote is None:
+                if ch.isspace():
+                    break
+                if ch in ";|&<>":
+                    return original, {}
+                if ch in "\"'":
+                    quote = ch
+                    idx += 1
+                    continue
+            elif ch == quote:
+                quote = None
+                idx += 1
+                continue
+
+            if ch == "\\" and quote != "'" and idx + 1 < len(original):
+                following = original[idx + 1]
+                if following in '\\"' or (quote is None and (following == "'" or following.isspace())):
+                    ch = following
+                    idx += 1
+            value.append(ch)
+            idx += 1
+
+        if quote is not None or idx == len(original):
+            return original, {}
+        while idx < len(original) and original[idx].isspace():
+            idx += 1
+        if idx == len(original) or original[idx] in ";|&<>":
+            return original, {}
+        env[match.group(1)] = "".join(value)
+    return original[idx:], env
 
 
 def shell_env(workspace_root: Path, command_env: dict[str, str]) -> dict[str, str]:
