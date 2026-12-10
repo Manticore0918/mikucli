@@ -3,6 +3,7 @@ from __future__ import annotations
 import tempfile
 import unittest
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 
@@ -272,6 +273,105 @@ class ToolTests(unittest.TestCase):
             result = tools.list_files()
             self.assertIn("visible.txt", result.content)
             self.assertNotIn(".mikucli", result.content)
+
+    def test_list_files_prunes_directories_before_scanning(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            for name in (
+                ".agents", ".git", ".mikucli", ".mypy_cache", ".nox", ".pytest_cache",
+                ".ruff_cache", ".tox", ".venv", "__pycache__", "build", "dist",
+                "node_modules", "pkg.egg-info", "target", "venv", "src/build",
+            ):
+                directory = root / name
+                directory.mkdir(parents=True)
+                (directory / "artifact").touch()
+            (root / "src" / "app.py").touch()
+            tools = ToolRegistry(Workspace(root))
+            iterdir = Path.iterdir
+
+            def scan_visible(directory):
+                self.assertIn(directory, (root, root / "src"))
+                return iterdir(directory)
+
+            with patch.object(Path, "iterdir", scan_visible):
+                result = tools.list_files()
+                for path in (".git", ".mikucli"):
+                    (root / path / "nested").mkdir()
+                    hidden = tools.list_files(f"{path}/nested")
+                    self.assertTrue(hidden.ok)
+                    self.assertEqual(hidden.content, "No files matched.")
+            self.assertTrue(result.ok)
+            self.assertEqual(result.content, "src/app.py")
+            for name in ("build", "dist"):
+                with self.subTest(name=name):
+                    result = tools.list_files(name)
+                    self.assertTrue(result.ok)
+                    self.assertEqual(result.content, f"{name}/artifact")
+
+    def test_list_files_stops_scanning_at_match_limit(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "z").mkdir()
+            (root / "first").mkdir()
+            for name in ("b.py", "a.py", "0.txt"):
+                (root / "first" / name).touch()
+            tools = ToolRegistry(Workspace(root))
+            iterdir = Path.iterdir
+            scanned = []
+
+            def scan_before_limit(directory):
+                scanned.append(directory)
+                return iterdir(directory)
+
+            with patch.object(Path, "iterdir", scan_before_limit):
+                result = tools.list_files(pattern="first/*.py", max_results=2)
+            self.assertEqual(scanned, [root, root / "first"])
+            self.assertTrue(result.ok)
+            self.assertEqual(result.content.splitlines(), ["first/a.py", "first/b.py"])
+
+    def test_list_files_rejects_nonpositive_limits(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            tools = ToolRegistry(Workspace(Path(tmp)))
+            for limit in (0, -1):
+                with self.subTest(limit=limit):
+                    result = tools.list_files(max_results=limit)
+                    self.assertFalse(result.ok)
+                    self.assertEqual(result.content, "max_results must be positive.")
+
+    def test_list_files_only_lists_safe_file_symlinks_by_their_own_names(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, ExitStack() as stack:
+            parent = Path(tmp).resolve()
+            root = parent / "workspace"
+            (root / ".git").mkdir(parents=True)
+            (root / ".git" / "config").touch()
+            (root / "target.txt").touch()
+            (parent / "outside.txt").touch()
+            links = {
+                root / "alias.txt": root / "target.txt",
+                root / "broken": root / "missing",
+                root / "cycle": root,
+                root / "external": parent / "outside.txt",
+                root / "hidden": root / ".git" / "config",
+            }
+            try:
+                for link, target in links.items():
+                    link.symlink_to(target, target_is_directory=target.is_dir())
+            except OSError:
+                # Some Windows installations restrict symlink creation.
+                for link in links:
+                    if not link.is_symlink():
+                        link.touch()
+                resolve = Path.resolve
+
+                def resolve_link(path, strict=False):
+                    return resolve(links.get(path, path), strict=strict)
+
+                stack.enter_context(patch.object(Path, "is_symlink", lambda p: p in links))
+                stack.enter_context(patch.object(Path, "resolve", resolve_link))
+
+            result = ToolRegistry(Workspace(root)).list_files()
+            self.assertTrue(result.ok)
+            self.assertEqual(result.content.splitlines(), ["alias.txt", "target.txt"])
 
     def test_save_long_term_memory_deduplicates(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

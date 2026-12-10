@@ -5,6 +5,7 @@ import os
 import signal
 import subprocess
 import threading
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -16,10 +17,12 @@ from ..memory import LongTermMemory, MemoryStorageError
 from ..sensitive_paths import DEFAULT_SENSITIVE_PATH_POLICY, SensitivePathMatch, SensitivePathPolicy
 from ..workspace import Workspace, WorkspaceError
 from .helpers import (
+    INTERNAL_HIDDEN_DIRS,
     MAX_READ_CHARS,
     MAX_READ_LINES,
     extract_leading_env_assignments,
     is_hidden_internal,
+    is_ignored_traversal_dir,
     large_file_message,
     optional_int,
     shell_env,
@@ -130,19 +133,46 @@ class ToolRegistry:
         raise ToolError(f"unknown tool: {name}")
 
     def list_files(self, path: str = ".", pattern: str = "*", max_results: int = 200) -> ToolResult:
+        if max_results <= 0:
+            return ToolResult(ok=False, content="max_results must be positive.")
         root = self.workspace.resolve(path)
         if not root.exists():
             return ToolResult(ok=False, content=f"path does not exist: {path}")
         if not root.is_dir():
             return ToolResult(ok=False, content=f"path is not a directory: {path}")
+        workspace_root = self.workspace.root
+        if is_hidden_internal(root, workspace_root):
+            return ToolResult(ok=True, content="No files matched.")
+
+        def _iter_files(directory: Path) -> Iterator[str]:
+            try:
+                entries = sorted(directory.iterdir(), key=lambda entry: entry.name)
+            except OSError:
+                return
+            for entry in entries:
+                if entry.name in INTERNAL_HIDDEN_DIRS:
+                    continue
+                if entry.is_symlink():
+                    try:
+                        target = entry.resolve(strict=True)
+                    except (OSError, RuntimeError):
+                        continue
+                    if not target.is_relative_to(workspace_root) or is_hidden_internal(target, workspace_root):
+                        continue
+                    if target.is_file():
+                        yield entry.relative_to(workspace_root).as_posix()
+                elif entry.is_dir():
+                    if not is_ignored_traversal_dir(entry.name):
+                        yield from _iter_files(entry)
+                elif entry.is_file():
+                    yield entry.relative_to(workspace_root).as_posix()
+
         matches: list[str] = []
-        for item in sorted(root.rglob("*")):
-            if len(matches) >= max_results:
-                break
-            if item.is_file() and not is_hidden_internal(item, self.workspace.root):
-                rel = self.workspace.relative(item)
-                if fnmatch.fnmatch(Path(rel).name, pattern) or fnmatch.fnmatch(rel, pattern):
-                    matches.append(rel)
+        for rel in _iter_files(root):
+            if fnmatch.fnmatch(Path(rel).name, pattern) or fnmatch.fnmatch(rel, pattern):
+                matches.append(rel)
+                if len(matches) >= max_results:
+                    break
         if not matches:
             return ToolResult(ok=True, content="No files matched.")
         return ToolResult(ok=True, content="\n".join(matches))

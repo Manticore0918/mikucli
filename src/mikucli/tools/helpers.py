@@ -8,6 +8,11 @@ from typing import Any
 
 MAX_READ_LINES = 400
 MAX_READ_CHARS = 16_000
+INTERNAL_HIDDEN_DIRS = frozenset({".git", ".mikucli"})
+DEFAULT_IGNORED_DIRS = frozenset({
+    ".agents", ".mypy_cache", ".nox", ".pytest_cache", ".ruff_cache", ".tox", ".venv",
+    "__pycache__", "build", "dist", "node_modules", "target", "venv",
+})
 
 
 def is_hidden_internal(path: Path, workspace_root: Path) -> bool:
@@ -15,7 +20,11 @@ def is_hidden_internal(path: Path, workspace_root: Path) -> bool:
         parts = path.relative_to(workspace_root).parts
     except ValueError:
         return False
-    return ".git" in parts or ".mikucli" in parts
+    return not INTERNAL_HIDDEN_DIRS.isdisjoint(parts)
+
+
+def is_ignored_traversal_dir(name: str) -> bool:
+    return name in INTERNAL_HIDDEN_DIRS or name in DEFAULT_IGNORED_DIRS or name.endswith(".egg-info")
 
 
 def optional_int(value: Any) -> int | None:
